@@ -46,7 +46,14 @@ async function openInstall() {
   }
   const inApp = /KAKAOTALK|NAVER|Instagram|FBAN|Line\//i.test(navigator.userAgent);
   const step = (n, ...kids) => h('li', h('span.step-n', n), h('div', ...kids));
-  const steps = isIOS
+  const iosChrome = isIOS && /CriOS/.test(navigator.userAgent);
+  const steps = iosChrome
+    ? [
+      step(1, '주소창 오른쪽 ', h('span.inline-ic', { html: SHARE_ICON }), h('b', ' 공유'), ' 버튼을 누릅니다. (안 보이면 아래쪽 ⋯ → 공유)'),
+      step(2, '목록에서 ', h('b', '홈 화면에 추가'), '를 누릅니다.'),
+      step(3, '오른쪽 위 ', h('b', '추가'), '를 누르면 홈 화면에 임장노트 아이콘이 생깁니다.'),
+    ]
+    : isIOS
     ? [
       inApp ? step(0, h('b', '먼저 Safari로 여세요. '), '카카오톡 등에서 열었다면 오른쪽 아래(또는 ⋯) 메뉴의 "Safari로 열기"를 누릅니다.') : null,
       step(1, '화면 아래쪽 ', h('span.inline-ic', { html: SHARE_ICON }), h('b', ' 공유'), ' 버튼을 누릅니다.'),
