@@ -4,7 +4,7 @@ import JSZip from 'jszip';
 import * as db from './db.js';
 import { I } from './icons.js';
 import { settings } from './settings.js';
-import { transcribe, summarize, testOpenAI, testAnthropic, analyzeDoc, synthesizeAuction } from './ai.js';
+import { transcribe, summarize, testOpenAI, testAnthropic, analyzeDoc, synthesizeAuction, AI_MODES } from './ai.js';
 import { reportBlocks, reportText, reportPdf } from './share.js';
 import {
   $, h, won, priceLabel, toPyeong, PYEONG, today, toast, ask, compressImage,
@@ -1158,8 +1158,10 @@ function renderSettings() {
     return h('label.field', h('span.lbl', label), inp, h('small.muted', help));
   };
   const stt = h('select', { id: 's-stt', onchange: () => settings.set('sttModel', stt.value) },
-    [['gpt-4o-transcribe', 'gpt-4o-transcribe (정확, 권장)'], ['gpt-4o-mini-transcribe', 'gpt-4o-mini-transcribe (저렴)'], ['whisper-1', 'whisper-1']]
-      .map(([v, t]) => h('option', { value: v, selected: (settings.get('sttModel') || 'gpt-4o-transcribe') === v }, t)));
+    [['gpt-4o-mini-transcribe', 'gpt-4o-mini-transcribe (기본, 저렴)'], ['gpt-4o-transcribe', 'gpt-4o-transcribe (더 정확, 약 2배)'], ['whisper-1', 'whisper-1']]
+      .map(([v, t]) => h('option', { value: v, selected: (settings.get('sttModel') || 'gpt-4o-mini-transcribe') === v }, t)));
+  const aiSel = h('select', { id: 's-aimode', onchange: () => { settings.set('aiMode', aiSel.value); toast('저장했습니다'); } },
+    Object.entries(AI_MODES).map(([v, m]) => h('option', { value: v, selected: (settings.get('aiMode') || 'save') === v }, m.label)));
   const usage = h('p.muted.small', '저장 공간 확인 중…');
   navigator.storage?.estimate?.().then(e => { usage.textContent = `이 휴대폰에 ${fmtSize(e.usage || 0)} 사용 중 (여유 ${fmtSize((e.quota || 0) - (e.usage || 0))})`; });
   const importIn = h('input', { type: 'file', accept: '.zip,application/zip', hidden: true, onchange: e => importZip(e.target.files[0]) });
@@ -1178,6 +1180,8 @@ function renderSettings() {
       h('p.muted.small', '키는 이 휴대폰 안에만 저장되고, 변환·정리할 때 각 회사 서버로 직접 보내집니다.'),
       keyField('openaiKey', 'OpenAI API 키 (음성 → 텍스트)', 'sk-…', 'platform.openai.com → API keys에서 발급'),
       h('label.field', h('span.lbl', '음성 변환 모델'), stt),
+      h('label.field', h('span.lbl', 'AI 품질 (녹음 정리 · 서류 분석)'), aiSel,
+        h('small.muted', '절약 모드로도 정리·서류 읽기는 충분합니다. 결과가 부족하거나 "자동 분석할 수 없습니다"가 나올 때만 균형으로 바꿔 다시 분석하세요.')),
       keyField('anthropicKey', 'Anthropic API 키 (Claude 정리)', 'sk-ant-…', 'console.anthropic.com → API Keys에서 발급'),
       aiTestBox()),
     h('section.sec', h('h2', '백업'),

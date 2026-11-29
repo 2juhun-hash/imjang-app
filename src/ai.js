@@ -11,7 +11,7 @@ async function transcribeBlob(blob, filename, onStatus) {
   if (!key) throw new Error('설정에서 OpenAI API 키를 먼저 입력하세요.');
   const fd = new FormData();
   fd.append('file', blob, filename);
-  fd.append('model', settings.get('sttModel') || 'gpt-4o-transcribe');
+  fd.append('model', settings.get('sttModel') || 'gpt-4o-mini-transcribe');
   fd.append('language', 'ko');
   fd.append('response_format', 'json');
   fd.append('prompt', '부동산 임장 현장 녹음입니다. 평, 전용면적, 매매가, 전세, 월세, 보증금, 역세권, 학군, 재건축, 리모델링 같은 용어가 나옵니다.');
@@ -101,6 +101,51 @@ export async function transcribe(audio, onStatus = () => {}) {
   return parts.join('\n');
 }
 
+/* ---------- Claude 호출: 비용 모드 ---------- */
+// 기본은 '절약'(Haiku 5.5, Opus의 약 1/40 가격). 설정에서 필요할 때만 상위 모델을 고름.
+export const AI_MODES = {
+  save: { label: '절약 · Claude Haiku 5.5 (기본, 가장 저렴)', model: 'claude-haiku-5-5', effort: { note: 'low', doc: 'low', synth: 'medium' }, fallbacks: false },
+  balance: { label: '균형 · Claude Sonnet 5.5 (약 20배 비쌈)', model: 'claude-sonnet-5-5', effort: { note: 'low', doc: 'medium', synth: 'medium' }, fallbacks: true },
+  best: { label: '정확 · Claude Opus 5.5 (약 40배 비쌈)', model: 'claude-opus-5-5', effort: { note: 'medium', doc: 'high', synth: 'high' }, fallbacks: true },
+};
+export const aiMode = () => AI_MODES[settings.get('aiMode')] || AI_MODES.save;
+
+function anthropicClient() {
+  const key = settings.get('anthropicKey');
+  if (!key) throw new Error('설정에서 Anthropic(Claude) API 키를 먼저 입력하세요.');
+  return new Anthropic({ apiKey: key, dangerouslyAllowBrowser: true });
+}
+
+// 구조화된 JSON 답을 받는 공통 호출
+async function claudeJson({ task, system, content, schema, what = '분석' }) {
+  const c = anthropicClient();
+  const m = aiMode();
+  const body = {
+    model: m.model,
+    max_tokens: 16000,
+    output_config: { effort: m.effort[task] || 'low', format: { type: 'json_schema', schema } },
+    system,
+    messages: [{ role: 'user', content }],
+  };
+  let res;
+  try {
+    // 상위 모델은 거절 시 다른 모델로 자동 대체(server-side fallback). Haiku는 대체 기능이 없어 일반 호출
+    res = m.fallbacks
+      ? await c.beta.messages.create({ ...body, betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' })
+      : await c.messages.create(body);
+  } catch (e) {
+    if (e instanceof Anthropic.AuthenticationError) throw new Error('Claude API 키가 올바르지 않습니다. 설정 → 연결 확인을 눌러 보세요.');
+    if (e instanceof Anthropic.RateLimitError) throw new Error('요청이 많아 잠시 막혔습니다. 1분 뒤 다시 시도하세요.');
+    if (e instanceof Anthropic.APIConnectionError) throw new Error('인터넷 연결을 확인하세요. 자료는 저장되어 있으니 나중에 다시 할 수 있습니다.');
+    if (e instanceof Anthropic.BadRequestError && /credit|balance/i.test(e.message)) throw new Error('Anthropic 크레딧이 없습니다. console.anthropic.com → Billing에서 충전하세요.');
+    if (e instanceof Anthropic.APIError) throw new Error(`${what} 실패: ${e.message}`);
+    throw e;
+  }
+  if (res.stop_reason === 'refusal') throw new Error(`이 자료는 자동 ${what}할 수 없습니다.${m.fallbacks ? '' : ' 설정 → AI 품질을 "균형"으로 바꿔 다시 시도해 보세요.'}`);
+  if (res.stop_reason === 'max_tokens') throw new Error(`자료가 너무 길어 ${what}이(가) 잘렸습니다. 필요한 부분만 나눠서 올려 주세요.`);
+  return JSON.parse(res.content.filter(b => b.type === 'text').map(b => b.text).join(''));
+}
+
 /* ---------- 텍스트 → 임장 노트 정리 (Claude) ---------- */
 
 const nullable = t => ({ anyOf: [{ type: t }, { type: 'null' }] });
@@ -149,34 +194,8 @@ const SYSTEM = `당신은 부동산 임장(현장 답사) 기록을 정리하는
 - price는 매매가 또는 경매 감정가/최저가, deposit은 전세금 또는 월세 보증금, rent는 월세입니다.`;
 
 export async function summarize(transcript, prop) {
-  const key = settings.get('anthropicKey');
-  if (!key) throw new Error('설정에서 Anthropic(Claude) API 키를 먼저 입력하세요.');
-  const client = new Anthropic({ apiKey: key, dangerouslyAllowBrowser: true });
-
   const known = prop ? `\n\n[이미 입력된 물건 정보]\n이름: ${prop.name || '-'}\n주소: ${prop.address || '-'}\n유형: ${prop.type || '-'} / 거래: ${prop.deal || '-'}` : '';
-
-  let res;
-  try {
-    res = await client.beta.messages.create({
-      model: 'claude-opus-5-5',
-      max_tokens: 16000,
-      betas: ['server-side-fallback-2026-07-01'],
-      fallbacks: 'default',
-      output_config: { effort: 'medium', format: { type: 'json_schema', schema: NOTE_SCHEMA } },
-      system: SYSTEM,
-      messages: [{ role: 'user', content: `[녹음 전사문]\n${transcript}${known}` }],
-    });
-  } catch (e) {
-    if (e instanceof Anthropic.AuthenticationError) throw new Error('Claude API 키가 올바르지 않습니다. 설정을 확인하세요.');
-    if (e instanceof Anthropic.RateLimitError) throw new Error('요청이 많아 잠시 막혔습니다. 1분 뒤 다시 시도하세요.');
-    if (e instanceof Anthropic.APIConnectionError) throw new Error('인터넷 연결을 확인하세요. 녹음은 저장되어 있으니 나중에 다시 정리할 수 있습니다.');
-    if (e instanceof Anthropic.APIError) throw new Error(`정리 실패: ${e.message}`);
-    throw e;
-  }
-  if (res.stop_reason === 'refusal') throw new Error('이 녹음은 자동 정리할 수 없습니다. 전사문을 직접 확인하세요.');
-  if (res.stop_reason === 'max_tokens') throw new Error('녹음이 너무 길어 정리가 잘렸습니다. 나눠서 올려주세요.');
-  const text = res.content.filter(b => b.type === 'text').map(b => b.text).join('');
-  return JSON.parse(text);
+  return claudeJson({ task: 'note', what: '정리', system: SYSTEM, schema: NOTE_SCHEMA, content: `[녹음 전사문]\n${transcript}${known}` });
 }
 
 /* ---------- 키 연결 확인 (설정 화면) ---------- */
@@ -208,7 +227,7 @@ export async function testAnthropic() {
   const client = new Anthropic({ apiKey: key, dangerouslyAllowBrowser: true });
   try {
     await client.messages.create({
-      model: 'claude-opus-5-5',
+      model: 'claude-haiku-5-5', // 연결 확인은 가장 저렴한 모델로
       max_tokens: 256,
       output_config: { effort: 'low' },
       messages: [{ role: 'user', content: '연결 확인입니다. "확인"이라고만 답하세요.' }],
@@ -272,40 +291,8 @@ const DOC_SYSTEM = `당신은 한국 부동산 법원경매 서류를 읽고 핵
 - rights.extinguished는 서류에 근거가 있을 때만 '말소' 또는 '인수'로, 아니면 '불명'으로 하세요.
 - risks에는 입찰자에게 불리할 수 있는 점(대항력 있는 임차인, 인수 권리, 위반건축물, 유치권·법정지상권 신고, 지분 매각 등)을 서류 근거와 함께 짧게 적으세요.`;
 
-function client() {
-  const key = settings.get('anthropicKey');
-  if (!key) throw new Error('설정에서 Anthropic(Claude) API 키를 먼저 입력하세요.');
-  return new Anthropic({ apiKey: key, dangerouslyAllowBrowser: true });
-}
-
-async function askJson(c, { system, content, schema }) {
-  let res;
-  try {
-    res = await c.beta.messages.create({
-      model: 'claude-opus-5-5',
-      max_tokens: 16000,
-      betas: ['server-side-fallback-2026-07-01'],
-      fallbacks: 'default',
-      output_config: { effort: 'high', format: { type: 'json_schema', schema } },
-      system,
-      messages: [{ role: 'user', content }],
-    });
-  } catch (e) {
-    if (e instanceof Anthropic.AuthenticationError) throw new Error('Claude API 키가 올바르지 않습니다. 설정 → 연결 확인을 눌러 보세요.');
-    if (e instanceof Anthropic.RateLimitError) throw new Error('요청이 많아 잠시 막혔습니다. 1분 뒤 다시 시도하세요.');
-    if (e instanceof Anthropic.APIConnectionError) throw new Error('인터넷 연결을 확인하세요.');
-    if (e instanceof Anthropic.BadRequestError && /credit|balance/i.test(e.message)) throw new Error('Anthropic 크레딧이 없습니다. console.anthropic.com → Billing에서 충전하세요.');
-    if (e instanceof Anthropic.APIError) throw new Error(`분석 실패: ${e.message}`);
-    throw e;
-  }
-  if (res.stop_reason === 'refusal') throw new Error('이 서류는 자동 분석할 수 없습니다.');
-  if (res.stop_reason === 'max_tokens') throw new Error('서류가 너무 길어 분석이 잘렸습니다. 필요한 쪽만 PDF로 저장해서 올려 주세요.');
-  return JSON.parse(res.content.filter(b => b.type === 'text').map(b => b.text).join(''));
-}
-
 // 서류 1개 분석
 export async function analyzeDoc(doc, prop) {
-  const c = client();
   const mime = doc.mime || doc.blob.type || '';
   let block;
   if (mime === 'application/pdf' || /\.pdf$/i.test(doc.name || '')) {
@@ -316,7 +303,8 @@ export async function analyzeDoc(doc, prop) {
   } else {
     throw new Error(`'${doc.name}'은(는) PDF나 사진이 아니라 읽을 수 없습니다. PDF로 저장해서 다시 올려 주세요.`);
   }
-  return askJson(c, {
+  return claudeJson({
+    task: 'doc',
     system: DOC_SYSTEM,
     schema: DOC_SCHEMA,
     content: [block, { type: 'text', text: `이 서류는 '${doc.kind}'(으)로 올려졌습니다. 물건: ${prop.name || '-'} / 사건번호: ${prop.caseNo || '-'} / 주소: ${prop.address || '-'}\n서류 내용을 정리하세요.` }],
@@ -344,7 +332,6 @@ const SYNTH_SYSTEM = `당신은 부동산 법원경매 물건의 서류 분석 �
 
 // 서류 분석 + 임장 기록 종합
 export async function synthesizeAuction(prop, docs, audios = []) {
-  const c = client();
   const material = {
     물건: { 이름: prop.name, 사건번호: prop.caseNo, 주소: prop.address, 유형: prop.type, 거래: prop.deal, '감정가/가격(만원)': prop.price, 전용면적: prop.area, 층: prop.floor, 준공: prop.year, 메모: prop.memo, 특징: prop.tags },
     주변시세: (prop.comps || []).map(x => ({ 거래: x.deal, 금액_만원: x.price, 면적: x.area, 시기: x.date, 출처: x.source })),
@@ -352,7 +339,8 @@ export async function synthesizeAuction(prop, docs, audios = []) {
     서류분석: docs.filter(d => d.analysis).map(d => ({ 서류: d.kind, 파일: d.name, ...d.analysis })),
     올리지_않은_필수서류: ['매각물건명세서', '감정평가서', '등기부등본', '건축물대장'].filter(k => !docs.some(d => d.kind === k)),
   };
-  return askJson(c, {
+  return claudeJson({
+    task: 'synth',
     system: SYNTH_SYSTEM,
     schema: SYNTH_SCHEMA,
     content: [{ type: 'text', text: `다음 자료로 최종 검토 의견을 작성하세요.\n${JSON.stringify(material, null, 1)}` }],
