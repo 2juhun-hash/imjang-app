@@ -1,5 +1,5 @@
 // 앱 화면은 오프라인에서도 열리도록 캐시 (카카오맵은 인터넷이 있어야 표시됨)
-const APP = 'imjang-app-v4';
+const APP = 'imjang-app-v5';
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(APP).then(c => c.addAll(['./', './index.html', './manifest.webmanifest', './icon.svg'])).then(() => self.skipWaiting()));
 });

@@ -421,3 +421,26 @@ body[data-view="new"] .fab, body[data-view="edit"] .fab, body[data-view="p"] .fa
 /* ---------- 구글 드라이브 안내 ---------- */
 .drive-link { justify-self: start; display: inline-flex; align-items: center; gap: 6px; border: 0; background: none; padding: 2px 0; color: var(--accent); font-size: 13px; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
 .drive-dot { width: 14px; height: 12px; flex: none; background: conic-gradient(from 210deg, #1fa463 0 120deg, #ffd04b 120deg 240deg, #4688f4 240deg 360deg); clip-path: polygon(50% 0, 100% 100%, 0 100%); }
+
+/* ---------- 서류 AI 분석 · 최종 보고서 ---------- */
+.flow { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; counter-reset: f; }
+.flow li { counter-increment: f; display: grid; grid-template-columns: 26px 1fr; column-gap: 10px; align-items: center; }
+.flow li::before { content: counter(f); grid-row: span 2; width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center; font-size: 12px; font-weight: 700; background: var(--line); color: var(--muted); }
+.flow li.done::before { content: '✓'; background: var(--accent); color: var(--accent-ink); }
+.flow b { font-size: 14px; }
+.flow small { font-size: 12px; color: var(--muted); }
+.err-line { margin: 0; color: var(--danger); }
+.verdict-row { display: grid; gap: 6px; }
+.verdict-pill { justify-self: start; font-size: 13px; font-weight: 800; padding: 4px 10px; border-radius: 999px; color: var(--vc); background: color-mix(in srgb, var(--vc) 14%, transparent); }
+.verdict-pill.good { --vc: var(--s-like); } .verdict-pill.warn { --vc: var(--s-hold); } .verdict-pill.bad { --vc: var(--danger); } .verdict-pill.muted { --vc: var(--s-out); }
+.check-list { list-style: none; padding: 0 !important; }
+.check-list li { display: flex; gap: 8px; align-items: flex-start; padding: 4px 0; }
+.check-list li > div { display: grid; min-width: 0; }
+.check-list small { color: var(--muted); font-size: 12px; }
+.chk { flex: none; font-size: 11px; font-weight: 800; padding: 2px 6px; border-radius: 5px; color: var(--cc); background: color-mix(in srgb, var(--cc) 14%, transparent); }
+.chk.ok { --cc: var(--s-like); } .chk.warn { --cc: var(--s-hold); } .chk.none { --cc: var(--s-out); }
+.doc-detail { border-top: 1px solid var(--line); padding-top: 8px; }
+.doc-detail summary { cursor: pointer; font-size: 14px; font-weight: 600; color: var(--accent); }
+.doc-detail[open] { display: grid; gap: 10px; }
+.auction .note-block ul { font-size: 13px; }
+.final-btn { background: var(--ink); color: var(--bg); border-color: var(--ink); }

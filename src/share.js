@@ -17,6 +17,8 @@ export function noteSections(s) {
 // 보고서 구조 (글과 이미지가 같은 내용을 씀)
 export function reportBlocks(p, { audios = [], docs = [] } = {}) {
   const B = [];
+  const isFinal = !!p.auction;
+  B.push({ t: 'kicker', text: `${isFinal ? (['경매', '공매'].includes(p.deal) ? '경매 물건 최종 보고서' : '물건 최종 보고서') : '임장 보고서'} · 작성 ${new Date().toLocaleDateString('ko-KR')}` });
   B.push({ t: 'title', text: p.name || '이름 없음' });
   const sub = [p.status, p.visitDate && `방문 ${p.visitDate}`, stars(p.rating)].filter(Boolean).join('  ·  ');
   if (sub) B.push({ t: 'sub', text: sub });
@@ -32,7 +34,42 @@ export function reportBlocks(p, { audios = [], docs = [] } = {}) {
   if (p.contact) B.push({ t: 'kv', k: '연락처', v: p.contact });
   if (p.tags?.length) B.push({ t: 'kv', k: '특징', v: p.tags.join(', ') });
 
-  if (p.memo) { B.push({ t: 'h', text: '메모' }); B.push({ t: 'p', text: p.memo }); }
+  // 종합 의견 (서류 AI 분석 + 임장)
+  const a = p.auction;
+  if (a) {
+    B.push({ t: 'h', text: '종합 의견' });
+    B.push({ t: 'verdict', text: a.verdict });
+    if (a.one_line) B.push({ t: 'p', text: a.one_line, bold: true });
+    if (a.appraisal) B.push({ t: 'kv', k: '감정가', v: a.appraisal });
+    if (a.min_price) B.push({ t: 'kv', k: '최저매각가', v: a.min_price });
+    if (a.base_right) B.push({ t: 'kv', k: '말소기준권리', v: a.base_right });
+    if (a.tenants_summary) B.push({ t: 'kv', k: '임차인', v: a.tenants_summary });
+    if (a.checks?.length) { B.push({ t: 'h2', text: '확인 체크' }); a.checks.forEach(c => B.push({ t: 'li', text: `[${c.status}] ${c.item}${c.note ? ` — ${c.note}` : ''}` })); }
+    if (a.assumed?.length) { B.push({ t: 'h2', text: '인수되는 권리' }); a.assumed.forEach(x => B.push({ t: 'li', text: x })); }
+    if (a.risks?.length) { B.push({ t: 'h2', text: '위험 요소' }); a.risks.forEach(x => B.push({ t: 'li', text: x })); }
+    if (a.todo?.length) { B.push({ t: 'h2', text: '추가로 확인할 것' }); a.todo.forEach(x => B.push({ t: 'li', text: x })); }
+  }
+
+  // 서류별 분석
+  const REQUIRED = ['매각물건명세서', '감정평가서', '등기부등본', '건축물대장'];
+  if (['경매', '공매'].includes(p.deal) || docs.some(d => d.analysis)) {
+    B.push({ t: 'h', text: '서류 확인' });
+    for (const k of REQUIRED) {
+      const d = docs.find(x => x.kind === k);
+      B.push({ t: 'kv', k, v: !d ? '없음 (미확인)' : d.analysis ? '확인 · AI 분석 완료' : '첨부됨 · 분석 전' });
+    }
+    for (const d of docs.filter(x => x.analysis)) {
+      const x = d.analysis;
+      B.push({ t: 'h2', text: `${d.kind}` });
+      (x.key_facts || []).forEach(f => B.push({ t: 'li', text: `${f.label}: ${f.value}` }));
+      (x.rights || []).forEach(r => B.push({ t: 'li', text: [r.order, r.date, r.type, r.holder, r.amount].filter(Boolean).join(' · ') + (r.extinguished && r.extinguished !== '불명' ? ` (${r.extinguished})` : '') }));
+      (x.tenants || []).forEach(t => B.push({ t: 'li', text: ['임차인', t.name, t.move_in && `전입 ${t.move_in}`, t.fixed_date && `확정 ${t.fixed_date}`, t.deposit && `보증금 ${t.deposit}`, t.claimed && `배당요구 ${t.claimed}`].filter(Boolean).join(' · ') }));
+      (x.assumed_rights || []).forEach(t => B.push({ t: 'li', text: `소멸되지 않는 권리: ${t}` }));
+      (x.risks || []).forEach(t => B.push({ t: 'li', text: `주의: ${t}` }));
+    }
+  }
+
+  if (p.memo) { B.push({ t: 'h', text: '임장 메모' }); B.push({ t: 'p', text: p.memo }); }
 
   // 주변 시세
   const comps = (p.comps || []).slice().sort((a, b) => (b.date || '').localeCompare(a.date || ''));
@@ -74,6 +111,7 @@ export function reportBlocks(p, { audios = [], docs = [] } = {}) {
     B.push({ t: 'h', text: `첨부 서류 ${docs.length}개` });
     docs.forEach(d => B.push({ t: 'li', text: `${d.kind} · ${d.name}` }));
   }
+  if (a) B.push({ t: 'note', text: '이 보고서의 서류 분석과 종합 의견은 AI가 서류를 읽고 정리한 검토 보조 자료입니다. 권리 인수 여부 등 최종 판단은 서류 원문과 전문가 확인을 거치세요.' });
   if (p.lat != null) {
     // 지도 링크는 글 공유에만 (보고서 이미지에서는 뺌)
     B.push({ t: 'h', text: '위치', textOnly: true });
@@ -85,7 +123,9 @@ export function reportBlocks(p, { audios = [], docs = [] } = {}) {
 export function reportText(blocks) {
   const out = [];
   for (const b of blocks) {
-    if (b.t === 'title') out.push(`■ ${b.text}`);
+    if (b.t === 'kicker') out.push(b.text);
+    else if (b.t === 'verdict') out.push(`판단: ${b.text}`);
+    else if (b.t === 'title') out.push(`■ ${b.text}`);
     else if (b.t === 'sub') out.push(b.text);
     else if (b.t === 'kv') out.push(`${b.k}: ${b.v}`);
     else if (b.t === 'h') out.push('', `[${b.text}]`);
@@ -134,7 +174,8 @@ export async function reportImages(blocks, firstPhoto, { fullLastPage = false } 
 
   // 머리 띠
   ctx.fillStyle = C.accent; ctx.fillRect(0, 0, W, 14);
-  ctx.font = `700 26px ${FONT}`; ctx.fillStyle = C.accent; ctx.fillText('임장노트', PAD, y); y += 48;
+  const kicker = blocks.find(b => b.t === 'kicker')?.text || '임장노트';
+  ctx.font = `700 26px ${FONT}`; ctx.fillStyle = C.accent; ctx.fillText(kicker, PAD, y); y += 48;
 
   if (firstPhoto) {
     try {
@@ -148,7 +189,16 @@ export async function reportImages(blocks, firstPhoto, { fullLastPage = false } 
 
   for (const b of blocks) {
     if (b.textOnly) continue; // 긴 녹음 원문은 글 공유에만
+    if (b.t === 'kicker') continue;
     if (b.t === 'title') text(b.text, 52, 800, C.ink, PAD, 1.3);
+    else if (b.t === 'verdict') {
+      const col = { '입찰 검토 가능': '#1f7a5a', '주의 필요': '#b07d0c', '입찰 비추천': '#b4382c' }[b.text] || '#5f6d66';
+      need(70); ctx.font = `800 32px ${FONT}`;
+      const w = ctx.measureText(b.text).width + 40;
+      ctx.fillStyle = col; ctx.globalAlpha = 0.12; ctx.fillRect(PAD, y, w, 56); ctx.globalAlpha = 1;
+      ctx.fillStyle = col; ctx.fillText(b.text, PAD + 20, y + 11); y += 72;
+    }
+    else if (b.t === 'note') { y += 20; text(b.text, 24, 400, C.muted, PAD, 1.5); }
     else if (b.t === 'sub') { text(b.text, 30, 500, C.muted); y += 10; }
     else if (b.t === 'kv') {
       ctx.font = `600 28px ${FONT}`;

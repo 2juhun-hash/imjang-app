@@ -4,7 +4,7 @@ import JSZip from 'jszip';
 import * as db from './db.js';
 import { I } from './icons.js';
 import { settings } from './settings.js';
-import { transcribe, summarize, testOpenAI, testAnthropic } from './ai.js';
+import { transcribe, summarize, testOpenAI, testAnthropic, analyzeDoc, synthesizeAuction } from './ai.js';
 import { reportBlocks, reportText, reportPdf } from './share.js';
 import {
   $, h, won, priceLabel, toPyeong, PYEONG, today, toast, ask, compressImage,
@@ -375,7 +375,9 @@ async function renderDetail(id) {
   // 서류 · 주변 시세 (경매·공매는 서류를 먼저)
   const docSec = await docsSection(p);
   const compSec = compsSection(p);
-  view.append(...(['경매', '공매'].includes(p.deal) ? [docSec, compSec] : [compSec, docSec]));
+  const docsNow = await db.docsOf(id);
+  const auctionSec = (['경매', '공매'].includes(p.deal) || docsNow.length) ? auctionSection(p, docsNow, audios, photos) : null;
+  view.append(...(['경매', '공매'].includes(p.deal) ? [docSec, auctionSec, compSec] : [compSec, docSec, auctionSec]).filter(Boolean));
 
   // 녹음 & AI 정리
   const audioIn = h('input', { type: 'file', accept: 'audio/*,.m4a,.mp3,.wav,.aac,.ogg,.webm', hidden: true, onchange: e => addAudioFiles(id, e.target.files) });
@@ -488,6 +490,87 @@ async function docsSection(p) {
       })));
   }
   if (docs.length) sec.append(list);
+  return sec;
+}
+
+/* ---------- 서류 AI 분석 → 최종 보고서 ---------- */
+// 흐름: 임장(사진·녹음·시세) → 서류 올리기 → AI 서류 분석 → 종합 의견 → 최종 보고서 PDF 공유
+
+const VERDICT_CLS = { '입찰 검토 가능': 'good', '주의 필요': 'warn', '입찰 비추천': 'bad', '판단 보류': 'muted' };
+
+function auctionSection(p, docs, audios, photos) {
+  const sec = h('section.sec.auction', h('h2', '서류 AI 분석 · 최종 보고서'));
+  const status = h('p.ai-status.small');
+  const have = new Set(docs.map(d => d.kind));
+  const analyzed = docs.filter(d => d.analysis);
+  const pending = docs.filter(d => !d.analysis);
+
+  // 1) 준비 상태
+  sec.append(h('ol.flow',
+    h(`li${photos.length || audios.length || p.memo ? '.done' : ''}`, h('b', '임장 기록'), h('small', `사진 ${photos.length} · 녹음 ${audios.length}${p.memo ? ' · 메모' : ''}`)),
+    h(`li${AUCTION_DOCS.every(k => have.has(k)) ? '.done' : ''}`, h('b', '필수 서류'), h('small', `${AUCTION_DOCS.filter(k => have.has(k)).length}/4 · ${AUCTION_DOCS.filter(k => !have.has(k)).join(', ') || '모두 올림'}`)),
+    h(`li${docs.length && !pending.length ? '.done' : ''}`, h('b', 'AI 서류 분석'), h('small', docs.length ? `${analyzed.length}/${docs.length}개 분석됨` : '서류를 먼저 올리세요')),
+    h(`li${p.auction ? '.done' : ''}`, h('b', '종합 의견'), h('small', p.auction ? new Date(p.auction.at).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '아직 없음'))));
+
+  const run = async (all) => {
+    btn.disabled = true; status.classList.remove('err');
+    try {
+      const targets = all ? docs : pending;
+      for (let i = 0; i < targets.length; i++) {
+        const d = targets[i];
+        status.textContent = `서류 읽는 중 (${i + 1}/${targets.length}) · ${d.kind}`;
+        try { d.analysis = await analyzeDoc(d, p); d.analyzedAt = Date.now(); d.analysisError = null; }
+        catch (e) { d.analysisError = e.message; }
+        await db.putDoc(d);
+      }
+      const ok = docs.filter(d => d.analysis);
+      status.textContent = '종합 의견 작성 중…';
+      p.auction = { ...(await synthesizeAuction(p, ok, audios)), at: Date.now(), docCount: ok.length };
+      await db.putProp(p);
+      const failed = docs.filter(d => d.analysisError);
+      toast(failed.length ? `분석 완료 (${failed.length}개 서류는 읽지 못함)` : '분석을 마쳤습니다', 3000);
+      route();
+    } catch (e) {
+      status.textContent = e.message; status.classList.add('err'); btn.disabled = false;
+    }
+  };
+  const btn = h('button.btn.primary', { disabled: !docs.length, onclick: () => run(false) }, icon('sparkle'),
+    !docs.length ? '서류를 올리면 분석할 수 있습니다' : pending.length ? `AI 서류 분석 (${pending.length}개)` : '종합 의견 다시 만들기');
+  const actions = h('div.row-btns.wrap', btn);
+  if (analyzed.length) actions.append(h('button.btn', { onclick: () => run(true) }, '전체 다시 분석'));
+  sec.append(actions, status);
+  docs.filter(d => d.analysisError).forEach(d => sec.append(h('p.small.err-line', `${d.kind}: ${d.analysisError}`)));
+
+  // 2) 종합 의견
+  const a = p.auction;
+  if (a) {
+    const kv = (k, v) => (v ? h('div.fact', h('dt', k), h('dd', v)) : null);
+    const list = (title, items) => (items?.length ? h('div.note-block', h('h3', title), h('ul', items.map(t => h('li', t)))) : null);
+    sec.append(
+      h('div.verdict-row', h(`span.verdict-pill.${VERDICT_CLS[a.verdict] || 'muted'}`, a.verdict), h('b', a.one_line)),
+      h('dl.facts', kv('감정가', a.appraisal), kv('최저매각가', a.min_price), kv('말소기준권리', a.base_right), kv('임차인', a.tenants_summary)),
+      a.checks?.length ? h('div.note-block', h('h3', '확인 체크'),
+        h('ul.check-list', a.checks.map(c => h('li', h(`span.chk.${c.status === '확인' ? 'ok' : c.status === '주의' ? 'warn' : 'none'}`, c.status), h('div', h('b', c.item), c.note ? h('small', c.note) : null))))) : null,
+      list('인수되는 권리', a.assumed),
+      list('위험 요소', a.risks),
+      list('추가로 확인할 것', a.todo));
+  }
+
+  // 3) 서류별 상세 (접어서)
+  for (const d of analyzed) {
+    const x = d.analysis;
+    sec.append(h('details.doc-detail',
+      h('summary', `${d.kind} 분석 · ${d.name}`),
+      x.key_facts?.length ? h('dl.facts', x.key_facts.map(f => h('div.fact', h('dt', f.label), h('dd', f.value)))) : null,
+      x.rights?.length ? h('div.note-block', h('h3', '권리 (접수일 순)'), h('ul', x.rights.map(r => h('li', [r.order, r.date, r.type, r.holder, r.amount].filter(Boolean).join(' · ') + (r.extinguished !== '불명' ? ` (${r.extinguished})` : '') + (r.note ? ` — ${r.note}` : ''))))) : null,
+      x.tenants?.length ? h('div.note-block', h('h3', '점유자 · 임차인'), h('ul', x.tenants.map(t => h('li', [t.name, t.part, t.move_in && `전입 ${t.move_in}`, t.fixed_date && `확정 ${t.fixed_date}`, t.deposit && `보증금 ${t.deposit}`, t.rent && `차임 ${t.rent}`, t.claimed && `배당요구 ${t.claimed}`].filter(Boolean).join(' · ') + (t.note ? ` — ${t.note}` : ''))))) : null,
+      x.assumed_rights?.length ? h('div.note-block', h('h3', '소멸되지 않는 권리'), h('ul', x.assumed_rights.map(t => h('li', t)))) : null,
+      x.risks?.length ? h('div.note-block', h('h3', '주의'), h('ul', x.risks.map(t => h('li', t)))) : null));
+  }
+
+  sec.append(
+    h('button.btn.block.final-btn', { onclick: () => shareProp(p, photos, audios) }, icon('share'), '최종 보고서 PDF 보내기'),
+    h('p.muted.small', 'AI가 서류를 읽고 정리한 검토 보조 자료입니다. 권리 인수 여부 등 최종 판단은 서류 원문과 전문가 확인을 거치세요.'));
   return sec;
 }
 
@@ -845,7 +928,8 @@ async function shareProp(p, photos, audios) {
   const blocks = reportBlocks(p, { audios, docs });
   const text = reportText(blocks);
 
-  const status = h('p.muted.small', '임장보고서 PDF 만드는 중…');
+  const reportName = p.auction ? '최종 보고서' : '임장보고서';
+  const status = h('p.muted.small', `${reportName} PDF 만드는 중…`);
   const btns = h('div.share-btns');
   const close = () => back.remove();
   const back = h('div.sheet-back', { onclick: e => e.target === back && close() },
@@ -858,8 +942,8 @@ async function shareProp(p, photos, audios) {
   let pdfFile = null;
   try {
     const blob = await reportPdf(blocks, photos.map(ph => ph.blob));
-    pdfFile = new File([blob], `${base}_임장보고서.pdf`, { type: 'application/pdf' });
-    status.textContent = `임장보고서 PDF 준비됨 (${fmtSize(blob.size)} · 사진 ${photos.length}장 포함)`;
+    pdfFile = new File([blob], `${base}_${reportName.replace(' ', '')}.pdf`, { type: 'application/pdf' });
+    status.textContent = `${reportName} PDF 준비됨 (${fmtSize(blob.size)} · 사진 ${photos.length}장 포함)`;
   } catch (e) {
     console.error(e);
     status.textContent = `PDF를 만들지 못했습니다: ${e.message}`;
@@ -889,8 +973,8 @@ async function shareProp(p, photos, audios) {
 
   btns.append(...[
     pdfFile && canFiles([pdfFile])
-      ? opt('임장보고서 PDF 보내기', '전체 내용 + 현장 사진이 담긴 PDF 한 파일', [pdfFile], null, true)
-      : pdfFile ? h('button.share-opt.primary', { onclick: savePdf }, h('b', '임장보고서 PDF 저장'), h('small', '이 기기에서는 바로 보낼 수 없어 파일로 저장합니다')) : null,
+      ? opt(`${reportName} PDF 보내기`, p.auction ? '서류 분석 · 종합 의견 · 임장 기록 · 현장 사진을 담은 PDF 한 파일' : '전체 내용 + 현장 사진이 담긴 PDF 한 파일', [pdfFile], null, true)
+      : pdfFile ? h('button.share-opt.primary', { onclick: savePdf }, h('b', `${reportName} PDF 저장`), h('small', '이 기기에서는 바로 보낼 수 없어 파일로 저장합니다')) : null,
     docFiles.length && pdfFile ? opt(`PDF + 서류 ${docFiles.length}개`, '보고서와 감정평가서·등기부 등 첨부 서류를 함께', [pdfFile, ...docFiles]) : null,
     opt('내용 글로 보내기', '메시지 글로 전체 내용 (녹음 원문 포함)', null, { text }),
     photoFiles.length ? opt(`사진 ${photoFiles.length}장`, '사진 원본만 보내기', photoFiles) : null,

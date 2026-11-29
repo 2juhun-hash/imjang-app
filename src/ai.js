@@ -224,3 +224,137 @@ export async function testAnthropic() {
     return { ok: false, msg: String(e.message || e) };
   }
 }
+
+/* ---------- 경매 서류 AI 분석 (Claude가 PDF·사진을 직접 읽음) ---------- */
+
+const MAX_DOC_BYTES = 22 * 1024 * 1024; // 요청 한도(32MB)에서 base64 증가분을 뺀 크기
+
+const blobToB64 = blob => new Promise((res, rej) => {
+  const fr = new FileReader();
+  fr.onload = () => res(String(fr.result).split(',')[1]);
+  fr.onerror = () => rej(fr.error);
+  fr.readAsDataURL(blob);
+});
+
+// 사진 서류는 JPEG로 줄여서 보냄 (HEIC 등도 처리)
+async function imageToJpeg(blob) {
+  const bmp = await createImageBitmap(blob);
+  const s = Math.min(1, 2400 / Math.max(bmp.width, bmp.height));
+  const c = document.createElement('canvas');
+  c.width = Math.round(bmp.width * s); c.height = Math.round(bmp.height * s);
+  c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+  return new Promise(r => c.toBlob(r, 'image/jpeg', 0.88));
+}
+
+const str = { type: 'string' };
+const strArr = { type: 'array', items: str };
+const obj = (props) => ({ type: 'object', additionalProperties: false, required: Object.keys(props), properties: props });
+
+const DOC_SCHEMA = obj({
+  doc_type: str,
+  key_facts: { type: 'array', items: obj({ label: str, value: str }) },
+  rights: { type: 'array', items: obj({ order: str, date: str, type: str, holder: str, amount: str, extinguished: { type: 'string', enum: ['말소', '인수', '불명'] }, note: str }) },
+  tenants: { type: 'array', items: obj({ name: str, part: str, move_in: str, fixed_date: str, deposit: str, rent: str, claimed: str, note: str }) },
+  assumed_rights: strArr,
+  risks: strArr,
+  notes: strArr,
+});
+
+const DOC_SYSTEM = `당신은 한국 부동산 법원경매 서류를 읽고 핵심을 뽑는 보조자입니다.
+- 서류에 실제로 적힌 내용만 옮기세요. 추측하거나 지어내지 마세요. 서류에 없는 칸은 빈 문자열이나 빈 배열로 두세요.
+- 날짜는 YYYY-MM-DD, 금액은 서류 표기 그대로(예: 240,000,000원) 적으세요.
+- 서류 종류별로 다음을 중점적으로 뽑으세요.
+  · 매각물건명세서: 사건번호, 최선순위 설정일자, 배당요구종기, 점유자·임차인(전입일, 확정일자, 보증금, 차임, 배당요구 여부), 매각으로 소멸하지 않는 권리, 지상권 개요, 비고란.
+  · 감정평가서: 감정평가액, 평가 기준일, 토지·건물 면적과 평가액, 이용 상태, 위치·교통·주변 환경, 특이사항.
+  · 등기사항전부증명서(등기부등본): 소유자, 갑구(압류·가압류·경매개시결정 등)와 을구(근저당·전세권 등) 권리를 접수일 순서로 rights에, 말소기준권리가 될 수 있는 최선순위 권리.
+  · 건축물대장: 주용도, 구조, 층수, 연면적·전용면적, 사용승인일, 위반건축물 표시 여부, 주차·승강기.
+  · 현황조사서: 점유 관계, 임차인 조사 내용, 현장 상황.
+- rights.extinguished는 서류에 근거가 있을 때만 '말소' 또는 '인수'로, 아니면 '불명'으로 하세요.
+- risks에는 입찰자에게 불리할 수 있는 점(대항력 있는 임차인, 인수 권리, 위반건축물, 유치권·법정지상권 신고, 지분 매각 등)을 서류 근거와 함께 짧게 적으세요.`;
+
+function client() {
+  const key = settings.get('anthropicKey');
+  if (!key) throw new Error('설정에서 Anthropic(Claude) API 키를 먼저 입력하세요.');
+  return new Anthropic({ apiKey: key, dangerouslyAllowBrowser: true });
+}
+
+async function askJson(c, { system, content, schema }) {
+  let res;
+  try {
+    res = await c.beta.messages.create({
+      model: 'claude-opus-5-5',
+      max_tokens: 16000,
+      betas: ['server-side-fallback-2026-07-01'],
+      fallbacks: 'default',
+      output_config: { effort: 'high', format: { type: 'json_schema', schema } },
+      system,
+      messages: [{ role: 'user', content }],
+    });
+  } catch (e) {
+    if (e instanceof Anthropic.AuthenticationError) throw new Error('Claude API 키가 올바르지 않습니다. 설정 → 연결 확인을 눌러 보세요.');
+    if (e instanceof Anthropic.RateLimitError) throw new Error('요청이 많아 잠시 막혔습니다. 1분 뒤 다시 시도하세요.');
+    if (e instanceof Anthropic.APIConnectionError) throw new Error('인터넷 연결을 확인하세요.');
+    if (e instanceof Anthropic.BadRequestError && /credit|balance/i.test(e.message)) throw new Error('Anthropic 크레딧이 없습니다. console.anthropic.com → Billing에서 충전하세요.');
+    if (e instanceof Anthropic.APIError) throw new Error(`분석 실패: ${e.message}`);
+    throw e;
+  }
+  if (res.stop_reason === 'refusal') throw new Error('이 서류는 자동 분석할 수 없습니다.');
+  if (res.stop_reason === 'max_tokens') throw new Error('서류가 너무 길어 분석이 잘렸습니다. 필요한 쪽만 PDF로 저장해서 올려 주세요.');
+  return JSON.parse(res.content.filter(b => b.type === 'text').map(b => b.text).join(''));
+}
+
+// 서류 1개 분석
+export async function analyzeDoc(doc, prop) {
+  const c = client();
+  const mime = doc.mime || doc.blob.type || '';
+  let block;
+  if (mime === 'application/pdf' || /\.pdf$/i.test(doc.name || '')) {
+    if (doc.blob.size > MAX_DOC_BYTES) throw new Error(`'${doc.name}'이(가) 너무 큽니다(22MB 초과). 필요한 쪽만 PDF로 저장해서 올려 주세요.`);
+    block = { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: await blobToB64(doc.blob) } };
+  } else if (mime.startsWith('image/') || /\.(jpe?g|png|heic|webp)$/i.test(doc.name || '')) {
+    block = { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: await blobToB64(await imageToJpeg(doc.blob)) } };
+  } else {
+    throw new Error(`'${doc.name}'은(는) PDF나 사진이 아니라 읽을 수 없습니다. PDF로 저장해서 다시 올려 주세요.`);
+  }
+  return askJson(c, {
+    system: DOC_SYSTEM,
+    schema: DOC_SCHEMA,
+    content: [block, { type: 'text', text: `이 서류는 '${doc.kind}'(으)로 올려졌습니다. 물건: ${prop.name || '-'} / 사건번호: ${prop.caseNo || '-'} / 주소: ${prop.address || '-'}\n서류 내용을 정리하세요.` }],
+  });
+}
+
+const SYNTH_SCHEMA = obj({
+  verdict: { type: 'string', enum: ['입찰 검토 가능', '주의 필요', '입찰 비추천', '판단 보류'] },
+  one_line: str,
+  appraisal: str,
+  min_price: str,
+  base_right: str,
+  tenants_summary: str,
+  assumed: strArr,
+  risks: strArr,
+  checks: { type: 'array', items: obj({ item: str, status: { type: 'string', enum: ['확인', '주의', '미확인'] }, note: str }) },
+  todo: strArr,
+});
+
+const SYNTH_SYSTEM = `당신은 부동산 법원경매 물건의 서류 분석 결과와 현장 임장 기록을 종합해 투자자에게 보고하는 보조자입니다.
+- 주어진 자료에 근거해서만 판단하세요. 자료가 없거나 서로 맞지 않으면 '미확인' 또는 '판단 보류'로 두고 todo에 무엇을 확인해야 하는지 적으세요.
+- checks에는 반드시 다음 항목을 포함하세요: 말소기준권리, 인수되는 권리, 대항력 있는 임차인, 배당요구 여부, 위반건축물, 유치권·법정지상권, 감정가 대비 시세, 현장 상태(임장).
+- base_right에는 말소기준권리로 보이는 권리와 날짜를 적으세요(예: 2019-03-02 근저당 ○○은행).
+- 금액·날짜는 서류 표기를 그대로 쓰세요. 법률 자문이 아니라 검토 보조라는 전제로, 단정하지 말고 근거를 짧게 붙이세요.`;
+
+// 서류 분석 + 임장 기록 종합
+export async function synthesizeAuction(prop, docs, audios = []) {
+  const c = client();
+  const material = {
+    물건: { 이름: prop.name, 사건번호: prop.caseNo, 주소: prop.address, 유형: prop.type, 거래: prop.deal, '감정가/가격(만원)': prop.price, 전용면적: prop.area, 층: prop.floor, 준공: prop.year, 메모: prop.memo, 특징: prop.tags },
+    주변시세: (prop.comps || []).map(x => ({ 거래: x.deal, 금액_만원: x.price, 면적: x.area, 시기: x.date, 출처: x.source })),
+    임장_녹음정리: audios.filter(a => a.summary).map(a => a.summary),
+    서류분석: docs.filter(d => d.analysis).map(d => ({ 서류: d.kind, 파일: d.name, ...d.analysis })),
+    올리지_않은_필수서류: ['매각물건명세서', '감정평가서', '등기부등본', '건축물대장'].filter(k => !docs.some(d => d.kind === k)),
+  };
+  return askJson(c, {
+    system: SYNTH_SYSTEM,
+    schema: SYNTH_SCHEMA,
+    content: [{ type: 'text', text: `다음 자료로 최종 검토 의견을 작성하세요.\n${JSON.stringify(material, null, 1)}` }],
+  });
+}
